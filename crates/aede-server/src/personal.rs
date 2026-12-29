@@ -60,6 +60,8 @@ mod search;
 
 #[path = "personal_album_selection.rs"]
 mod album_selection;
+#[path = "personal_artist_discovery.rs"]
+mod artist_discovery;
 #[path = "personal_folders.rs"]
 mod folders;
 #[path = "personal_track_discovery.rs"]
@@ -137,6 +139,10 @@ pub(super) fn account_routes() -> Router<ApiState> {
         .merge(radio_note::routes())
         .merge(preferred_editions::routes())
         .route(
+            "/api/me/v1/presentation/artist-discovery",
+            get(artist_discovery::read),
+        )
+        .route(
             "/api/me/v1/presentation/track-discovery",
             get(track_discovery::read),
         )
@@ -155,29 +161,26 @@ struct PersonalOwner {
 fn spawn_personal<T: Send + 'static>(
     slots: Arc<Semaphore>,
     work: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
-) -> Result<tokio::task::JoinHandle<Result<T, ApiError>>, ApiError> {
-    // The task owns the wait: like the work itself, it does not depend on the
-    // HTTP client staying connected.
-    Ok(tokio::spawn(async move {
-        let permit = read_personal_slot(&slots).await?;
-        match spawn_personal_admitted(permit, work).await {
-            Ok(result) => result,
-            // Let the caller see a failed worker exactly as if it had awaited it.
-            Err(failure) => match failure.try_into_panic() {
-                Ok(panic) => std::panic::resume_unwind(panic),
-                Err(_) => Err(personal_busy()),
-            },
-        }
-    }))
+) -> Result<impl Future<Output = Result<Result<T, ApiError>, tokio::task::JoinError>>, ApiError> {
+    // Keep the wait attached to this request. A cancelled queued write must
+    // never start later in an independent task.
+    if slots.is_closed() {
+        return Err(personal_busy());
+    }
+    Ok(async move {
+        let permit = match read_personal_slot(&slots).await {
+            Ok(permit) => permit,
+            Err(failure) => return Ok(Err(failure)),
+        };
+        spawn_personal_admitted(permit, work).await
+    })
 }
 
-/// Short bursts can wait asynchronously for the same bounded worker pool.
+/// Short read bursts can wait asynchronously for the same bounded worker pool.
 async fn read_personal_slot(
     slots: &Arc<Semaphore>,
 ) -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
-    inspection::queued(slots.clone())
-        .await
-        .ok_or_else(personal_busy)
+    admission::queued(slots).await.ok_or_else(personal_busy)
 }
 
 fn personal_busy() -> ApiError {
@@ -586,7 +589,7 @@ pub(super) fn browse_preferred(
         return Ok(Vec::new());
     };
     let _guard = StoreLock::try_read(data_dir).map_err(personal_lock_failure)?;
-    Ok(read_personal(data_dir)?
+    Ok(read_annotations(data_dir, owner, None)?
         .annotations
         .into_iter()
         .filter(|row| {
@@ -599,15 +602,28 @@ pub(super) fn browse_preferred(
 fn read_personal(data_dir: &Path) -> Result<UserData, ApiError> {
     let path = user::user_path(data_dir);
     Ok(user::load(&path)
-        .map_err(|failure| {
-            eprintln!("API user data read failed: {failure}");
-            error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "user_unavailable",
-                "personal data could not be read",
-            )
-        })?
+        .map_err(personal_read_failed)?
         .unwrap_or_default())
+}
+
+fn read_annotations(
+    dir: &Path,
+    owner: &str,
+    target: Option<&EntityRef>,
+) -> Result<UserData, ApiError> {
+    match user::sqlite::annotations(dir, owner, target).map_err(personal_read_failed)? {
+        Some(view) => Ok(view),
+        None => read_personal(dir),
+    }
+}
+
+fn personal_read_failed(failure: store::StoreError) -> ApiError {
+    eprintln!("API user data read failed: {failure}");
+    error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "user_unavailable",
+        "personal data could not be read",
+    )
 }
 
 fn load_personal(data_dir: &Path, catalog: &Catalog) -> Result<UserData, ApiError> {
@@ -634,15 +650,17 @@ fn personal_lock_failure(failure: std::io::Error) -> ApiError {
 
 fn read_personal_catalog(data_dir: &Path) -> Result<Catalog, ApiError> {
     store::load(&store::catalog_path(data_dir))
-        .map_err(|failure| {
-            eprintln!("API personal catalog read failed: {failure}");
-            error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "the current catalog could not be read",
-            )
-        })?
+        .map_err(personal_catalog_failed)?
         .ok_or_else(unavailable)
+}
+
+fn personal_catalog_failed(failure: store::StoreError) -> ApiError {
+    eprintln!("API personal catalog read failed: {failure}");
+    error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "store_error",
+        "the current catalog could not be read",
+    )
 }
 
 /// Share the read lock while capturing a coherent store snapshot. The projection is
@@ -746,7 +764,54 @@ fn locked_update<T>(
     owner: &PersonalOwner,
     update: impl FnOnce(&Catalog, &mut UserData) -> Result<T, ApiError>,
 ) -> Result<T, ApiError> {
-    let (_guard, catalog, mut data) = locked_personal(state)?;
+    update_personal(data_dir, state, owner, locked_personal(state)?, update)
+}
+
+fn locked_annotation(
+    state: &ApiState,
+    owner: &PersonalOwner,
+    target: &EntityRef,
+    write: bool,
+) -> Result<(StoreLock, Catalog, UserData), ApiError> {
+    let dir = &state.data_dir;
+    let guard = if write {
+        StoreLock::try_acquire(dir)
+    } else {
+        StoreLock::try_read(dir)
+    }
+    .map_err(personal_lock_failure)?;
+    let path = store::catalog_path(dir);
+    if !store::sqlite::is_catalog(&path) || crate::parental::supervised(state) {
+        return load_locked_personal(state, guard);
+    }
+    let mut data = if write {
+        read_personal(dir)?
+    } else {
+        read_annotations(dir, &owner.id, Some(target))?
+    };
+    let reader = store::sqlite::browse::Reader::open(&path)
+        .map_err(personal_catalog_failed)?
+        .ok_or_else(unavailable)?;
+    let Some(catalog) = reader
+        .annotation_target_evidence(&data, &owner.id, target, write.then_some(dir.as_path()))
+        .map_err(personal_catalog_failed)?
+    else {
+        drop(reader);
+        return load_locked_personal(state, guard);
+    };
+    if write {
+        user::reconcile(&mut data, &catalog);
+    }
+    Ok((guard, catalog, data))
+}
+
+fn update_personal<T>(
+    data_dir: &Path,
+    state: &ApiState,
+    owner: &PersonalOwner,
+    (_guard, catalog, mut data): (StoreLock, Catalog, UserData),
+    update: impl FnOnce(&Catalog, &mut UserData) -> Result<T, ApiError>,
+) -> Result<T, ApiError> {
     owner.recheck(state)?;
     let result = update(&catalog, &mut data)?;
     if let Err(failure) = aede_core::achievements::refresh(
@@ -833,7 +898,7 @@ async fn annotation(
     empty_body(&body(request).await?)?;
     let reference = reference(parsed_query(input)?)?;
     spawn_personal(state.inspection_slots.clone(), move || {
-        let (_guard, catalog, data) = locked_personal(&state)?;
+        let (_guard, catalog, data) = locked_annotation(&state, &owner, &reference, false)?;
         owner.recheck(&state)?;
         let reference = canonical_target(&catalog, &reference)?;
         owner.admit(
@@ -872,7 +937,8 @@ async fn update_annotation(
     let data_dir = state.data_dir.clone();
     spawn_personal(state.inspection_slots.clone(), move || {
         let now = clock::now_seconds();
-        let saved = locked_update(&data_dir, &state, &owner, |catalog, data| {
+        let snapshot = locked_annotation(&state, &owner, &reference, true)?;
+        let saved = update_personal(&data_dir, &state, &owner, snapshot, |catalog, data| {
             let reference = canonical_target(catalog, &reference)?;
             if !matches!(patch.album_hidden, Field::Missing) && reference.kind != EntityKind::Track
             {
@@ -2099,7 +2165,7 @@ async fn indexed_annotations<T: Send + 'static>(
     let owner = owner.clone();
     spawn_personal(state.inspection_slots.clone(), move || {
         let lock = StoreLock::try_read(&state.data_dir).map_err(personal_lock_failure)?;
-        let data = read_personal(&state.data_dir)?;
+        let data = read_annotations(&state.data_dir, &owner.id, None)?;
         let catalog = runtime::sqlite_page(&state, |reader| {
             drop(lock);
             reader

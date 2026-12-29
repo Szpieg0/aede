@@ -111,7 +111,7 @@ pub(super) enum PlaybackReadFailure {
     Shutdown,
 }
 
-/// Waveform decoding and navigation may occupy inspections for seconds. Keep
+/// Large catalogue queries may occupy inspection workers for seconds. Keep
 /// explicit playback reads bounded independently so they cannot starve startup.
 /// The actual worker retains admission even after client cancellation.
 pub(super) async fn playback_read_slot(
@@ -137,26 +137,6 @@ pub(super) async fn playback_slot(
     }
 }
 
-/// Opening one page asks for a dozen small reads at once, far more than there
-/// are workers. Each takes milliseconds, so waiting briefly in arrival order
-/// serves them all; refusing them outright only made every client retry.
-#[cfg(not(test))]
-const QUEUE_WAIT: Duration = Duration::from_secs(5);
-/// Tests that hold every worker must not wait as long as a real client would.
-#[cfg(test)]
-const QUEUE_WAIT: Duration = Duration::from_millis(400);
-
-/// Wait for a worker, or return `None` when the server is genuinely overloaded.
-/// The queue itself is bounded by the connection limit.
-pub(super) async fn queued(
-    slots: Arc<tokio::sync::Semaphore>,
-) -> Option<tokio::sync::OwnedSemaphorePermit> {
-    tokio::time::timeout(QUEUE_WAIT, slots.acquire_owned())
-        .await
-        .ok()?
-        .ok()
-}
-
 /// CPU-bound graph inspection and local store reads never occupy a runtime
 /// worker. Keep the permit until the blocking work finishes, even if its HTTP
 /// client disconnects; dropping a handler must not bypass the admission limit.
@@ -165,7 +145,7 @@ where
     T: Send + 'static,
     F: FnOnce(&ApiState) -> Result<T, ApiError> + Send + 'static,
 {
-    let permit = queued(state.inspection_slots.clone())
+    let permit = admission::queued(&state.inspection_slots)
         .await
         .ok_or_else(busy)?;
     inspect_admitted(state, permit, operation).await

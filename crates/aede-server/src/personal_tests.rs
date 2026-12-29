@@ -1477,3 +1477,82 @@ fn collection_ids_follow_renames_and_never_select_another_owners_collection() {
         cleanup(&state);
     });
 }
+
+#[test]
+fn sqlite_annotation_round_trip_with_two_owners_and_shared_reader() {
+    use crate::accounts_test_support::{Fixture, http, login};
+    use crate::test_support::{encoded, start_server, test_runtime};
+    let runtime = test_runtime();
+    let fixture = Fixture::new();
+    let dir = &fixture.0.data_dir;
+    let catalog = fixture.0.catalog.blocking_read().clone().unwrap();
+    let target = EntityRef::of(&catalog, EntityKind::Track, 0).unwrap();
+    let route = format!("/api/me/v1/annotation?ref={}", encoded(&target.to_token()));
+    {
+        let _lock = StoreLock::try_acquire(dir).unwrap();
+        user::save(&UserData::default(), &user::user_path(dir)).unwrap();
+        user::sqlite::migrate(dir).unwrap();
+        store::sqlite::migrate(dir).unwrap();
+    }
+    let (address, server) = runtime.block_on(start_server(fixture.0.clone()));
+    let alice = login(address, "alice");
+    let bob = login(address, "bob");
+    let (status, result, _) = http(
+        address,
+        "PUT",
+        &route,
+        Some(&alice),
+        r#"{"loved":true,"rating":4,"note":"Alice"}"#,
+    );
+    assert_eq!(status, 200, "{result}");
+    {
+        let _reader = StoreLock::try_read(dir).unwrap();
+        let (status, current, _) = http(address, "GET", &route, Some(&alice), "");
+        assert_eq!(status, 200, "{current}");
+        assert_eq!(result, current);
+        let (status, current, _) = http(address, "GET", &route, Some(&bob), "");
+        assert_eq!(status, 200, "{current}");
+        assert!(current["annotation"].is_null());
+        assert_eq!(
+            http(address, "PUT", &route, Some(&alice), r#"{"loved":false}"#).0,
+            409
+        );
+    }
+    let (status, result, _) = http(address, "PUT", &route, Some(&bob), r#"{"rating":2}"#);
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(
+        http(address, "GET", &route, Some(&alice), "").1["annotation"]["rating"],
+        4
+    );
+    server.abort();
+}
+
+#[test]
+fn burst_admission_personal_work_drops_cancelled_waiters_and_keeps_followers() {
+    crate::test_support::test_runtime().block_on(async {
+        let slots = Arc::new(Semaphore::new(1));
+        let occupied = slots.clone().acquire_owned().await.unwrap();
+        let (sent, mut received) = tokio::sync::oneshot::channel();
+        let waiting = spawn_personal(slots.clone(), move || {
+            let _ = sent.send(());
+            Ok(())
+        })
+        .unwrap_or_else(|_| panic!("short contention should queue"));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), waiting)
+                .await
+                .is_err()
+        );
+        let next =
+            spawn_personal(slots.clone(), || Ok(42)).unwrap_or_else(|_| panic!("queued follower"));
+        let (result, ()) = tokio::join!(next, async {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            drop(occupied);
+        });
+        assert_eq!(result.unwrap().ok(), Some(42));
+        assert!(matches!(
+            received.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
+    });
+}

@@ -25,6 +25,11 @@ struct Parameters {
     size: Option<u32>,
 }
 
+pub(super) fn is_spectrum_preview(uri: &axum::http::Uri) -> bool {
+    Query::<Parameters>::try_from_uri(uri)
+        .is_ok_and(|Query(parameters)| parameters.kind == "spectrum-preview")
+}
+
 pub(super) fn artist_folder(catalog: &Catalog, id: Id, data_dir: &Path) -> Option<PathBuf> {
     let artist = catalog.artist(id)?;
     let releases: Vec<_> = catalog
@@ -257,8 +262,11 @@ async fn read(
         if parameters.size.is_some() {
             return Err(invalid_query("the spectrum preview has fixed geometry"));
         }
-        let (rendered, transfer) =
-            waveform::inspect(state, identity, &parameters.reference, move |_, source| {
+        let (rendered, transfer) = waveform::inspect(
+            state,
+            identity,
+            &parameters.reference,
+            move |_, source, _| {
                 let start = std::time::Instant::now();
                 let expired = || start.elapsed() >= Duration::from_secs(25);
                 let bytes = aede_core::spectrum::preview(
@@ -281,8 +289,9 @@ async fn read(
                     },
                     transfer,
                 ))
-            })
-            .await?;
+            },
+        )
+        .await?;
         return response(rendered, transfer);
     }
     let indexed =

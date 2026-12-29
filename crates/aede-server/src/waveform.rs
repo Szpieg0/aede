@@ -1,12 +1,23 @@
 //! Authenticated, source-guarded complete-track waveform cache.
 use super::auth::confirm_access;
-use super::playback_api::{TrackSource, source_from_catalog, validate_source};
+use super::playback_api::{TrackSource, source_from_catalog, validated_source_metadata};
 use super::*;
 use aede_core::playback::waveform;
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
-use std::io::Read;
+use std::io::{self, Read};
+
+#[cfg(windows)]
+#[path = "waveform_windows.rs"]
+mod windows_revision;
+
+#[derive(PartialEq, Eq)]
+pub(super) struct SourceRevision {
+    evidence: String,
+    cacheable: bool,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Parameters {
@@ -42,36 +53,41 @@ async fn read(
             .is_some(),
     };
     let reference = query.reference.clone();
-    inspect(state, identity, &reference, move |state, source| {
-        let mut hash = DefaultHasher::new();
-        (
-            source.reference.to_token(),
-            &source.path,
-            source.file.size,
-            source.file.mtime,
-            source.mtime_subseconds,
-            source.sacd,
-        )
-            .hash(&mut hash);
-        if let Some(frames) = source
-            .image_member
-            .as_ref()
-            .and_then(aede_core::data_image::Entry::cue_frames)
-        {
-            frames.hash(&mut hash);
-        }
+    let render = move |state: &ApiState, source: &TrackSource, revision: &SourceRevision| {
         let cache_dir = state.data_dir.join("waveforms");
-        let path = cache_dir.join(format!(
-            "v1-{}-{}-{:016x}.json",
-            aede_core::PCM_DECODER_PROVENANCE,
-            aede_core::PCM_ADMISSION_REVISION,
-            hash.finish()
-        ));
-        if let Ok(metadata) = fs::symlink_metadata(&path)
+        let path = revision.cacheable.then(|| {
+            let mut hash = DefaultHasher::new();
+            (
+                source.reference.to_token(),
+                &source.path,
+                source.file.size,
+                source.file.mtime,
+                source.mtime_subseconds,
+                revision.evidence.as_str(),
+                source.sacd,
+            )
+                .hash(&mut hash);
+            if let Some(frames) = source
+                .image_member
+                .as_ref()
+                .and_then(aede_core::data_image::Entry::cue_frames)
+            {
+                frames.hash(&mut hash);
+            }
+            cache_dir.join(format!(
+                "v1-{}-{}-{:016x}.json",
+                aede_core::PCM_DECODER_PROVENANCE,
+                aede_core::PCM_ADMISSION_REVISION,
+                hash.finish()
+            ))
+        });
+        if let Some(path) = &path
+            && check_cache_directory(&cache_dir).is_ok()
+            && let Ok(metadata) = fs::symlink_metadata(path)
             && metadata.is_file()
             && !metadata.file_type().is_symlink()
             && metadata.len() <= 65536
-            && let Ok(bytes) = cached_bytes(&path)
+            && let Ok(bytes) = cached_bytes(path)
             && let Ok(view) = serde_json::from_slice::<View>(&bytes)
             && view.reference == query.reference
             && valid(&view)
@@ -88,7 +104,9 @@ async fn read(
             eprintln!("waveform decode failed: {message}");
             failure("audio could not be decoded within waveform budget")
         })?;
-        revalidate(source)?;
+        // The decoder already checked CUE bounds when opening the member.
+        // Cache only under those bounds and the same audio-file revision.
+        ensure_current(source, revision)?;
         let view = View {
             reference: query.reference,
             duration_ms: decoded.duration_ms,
@@ -96,34 +114,36 @@ async fn read(
             bucket_frames: decoded.bucket_frames,
             peaks: decoded.peaks,
         };
-        let bytes =
-            serde_json::to_vec(&view).map_err(|_| failure("waveform serialization failed"))?;
-        if let Err(error) = fs::create_dir_all(&cache_dir)
-            .and_then(|()| aede_core::store::write_new_atomic(&path, &bytes))
-        {
-            eprintln!("could not cache the decoded waveform: {error}");
+        if let Some(path) = path {
+            let bytes =
+                serde_json::to_vec(&view).map_err(|_| failure("waveform serialization failed"))?;
+            if let Err(error) = prepare_cache_directory(&cache_dir)
+                .and_then(|()| aede_core::store::write_new_atomic(&path, &bytes))
+            {
+                eprintln!("could not cache the decoded waveform: {error}");
+            }
         }
         Ok(Json(view))
-    })
-    .await
+    };
+    inspect(state, identity, &reference, render).await
 }
 
-/// Both visualizations require the same catalogue identity, inspection budget
+/// Both visualizations require the same catalogue identity, dedicated decoder
 /// and final session check. Never expose a filesystem path as a query parameter.
 pub(super) async fn inspect<T: Send + 'static>(
     state: ApiState,
     identity: auth::SocketIdentity,
     reference: &str,
-    render: impl FnOnce(&ApiState, &TrackSource) -> Result<T, ApiError> + Send + 'static,
+    render: impl FnOnce(&ApiState, &TrackSource, &SourceRevision) -> Result<T, ApiError>
+    + Send
+    + 'static,
 ) -> Result<T, ApiError> {
     let requested = EntityRef::parse_token(reference)
         .filter(|value| value.kind == EntityKind::Track && !value.key.is_empty())
         .ok_or_else(|| invalid_query("ref must name a track"))?;
-    let permit = state
-        .inspection_slots
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| {
+    let permit = admission::queued(&state.reserved.decode)
+        .await
+        .ok_or_else(|| {
             error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "waveform_busy",
@@ -136,32 +156,77 @@ pub(super) async fn inspect<T: Send + 'static>(
             source_from_catalog(catalog, &requested)
                 .map_err(|_| failure("current track source unavailable; rescan first"))
         })?;
-        validate_source(&source)
-            .map_err(|_| failure("source changed or unavailable; rescan first"))?;
-        let result = render(&state, &source)?;
-        revalidate(&source)?;
+        let revision = source_revision(&source)?;
+        let result = render(&state, &source, &revision);
+        // A stale sheet can cause the decoder itself to fail. Check the
+        // selection before returning that generic decoder error to the client.
+        if let Some(member) = &source.image_member {
+            member
+                .validate_cue_source(&source.path)
+                .map_err(|message| {
+                    eprintln!("waveform CUE validation failed: {message}");
+                    failure("CUE source changed or unavailable; rescan first")
+                })?;
+        }
+        ensure_current(&source, &revision)?;
         confirm_access(&state, &identity)?;
-        Ok(result)
+        result
     })
     .await
     .map_err(|_| failure("waveform worker failed"))?
 }
-fn revalidate(source: &TrackSource) -> Result<(), ApiError> {
-    if let Some(member) = &source.image_member {
-        member
-            .validate_cue_source(&source.path)
-            .map_err(|message| {
-                eprintln!("waveform CUE validation failed: {message}");
-                failure("CUE source changed or unavailable; rescan first")
-            })?;
-    }
-    validate_source(source).map_err(|_| failure("source changed or unavailable; rescan first"))
+fn source_revision(source: &TrackSource) -> Result<SourceRevision, ApiError> {
+    let metadata = validated_source_metadata(source)
+        .map_err(|_| failure("source changed or unavailable; rescan first"))?;
+    let evidence = aede_audio::loudness::file_revision(&metadata);
+    #[cfg(windows)]
+    let revision = match windows_revision::change_time(&source.path, &metadata) {
+        Some(change_time) => SourceRevision {
+            evidence: format!("windows-v1:{change_time}:{evidence}"),
+            cacheable: true,
+        },
+        // Creation time alone cannot identify in-place edits. Keep serving the
+        // visualization, but bypass the cache on volumes without change time.
+        None => SourceRevision {
+            evidence,
+            cacheable: false,
+        },
+    };
+    #[cfg(not(windows))]
+    let revision = SourceRevision {
+        evidence,
+        cacheable: true,
+    };
+    Ok(revision)
 }
-fn cached_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+fn ensure_current(source: &TrackSource, revision: &SourceRevision) -> Result<(), ApiError> {
+    if source_revision(source)? != *revision {
+        return Err(failure("source changed or unavailable; rescan first"));
+    }
+    Ok(())
+}
+fn check_cache_directory(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(io::Error::other(
+            "waveform cache requires a directory without a symbolic link",
+        ));
+    }
+    Ok(())
+}
+fn prepare_cache_directory(path: &Path) -> io::Result<()> {
+    match fs::create_dir(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    check_cache_directory(path)
+}
+fn cached_bytes(path: &Path) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     fs::File::open(path)?.take(65537).read_to_end(&mut bytes)?;
     if bytes.len() > 65536 {
-        return Err(std::io::Error::other("waveform cache too large"));
+        return Err(io::Error::other("waveform cache too large"));
     }
     Ok(bytes)
 }
